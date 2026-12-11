@@ -1,0 +1,133 @@
+"""Small helpers around the `gh` CLI shared by the workflow scripts."""
+import json
+import os
+import pathlib
+import subprocess
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
+# Only comments written by this account count as the workflows' own state.
+BOT = os.environ.get("BOT_LOGIN", "github-actions[bot]")
+
+
+def gh(*args):
+    """Run a `gh` command and return what it printed. Raises if the command fails."""
+    return subprocess.run(["gh", *args], capture_output=True, text=True, check=True, cwd=ROOT).stdout
+
+
+def run(*command):
+    """Run a command in the repository, with its output going to the workflow log. Raises if it fails."""
+    subprocess.run(command, check=True, cwd=ROOT)
+
+
+def repo():
+    """This repository as `owner/name`."""
+    return os.environ.get("GH_REPO") or os.environ["GITHUB_REPOSITORY"]
+
+
+def paged(path):
+    """Every item of a list endpoint, across all pages."""
+    return [json.loads(line) for line in gh("api", "--paginate", path, "--jq", ".[] | @json").splitlines()]
+
+
+def open_issues(*labels):
+    """Open issues that carry all the labels. The REST list is consistent right after a write."""
+    issues = paged(f"repos/{repo()}/issues?state=open&per_page=100&labels={','.join(labels)}")
+    return [issue for issue in issues if "pull_request" not in issue]
+
+
+def find_comment(issue, marker):
+    """The newest comment by the workflows on the issue that carries the hidden marker, or None."""
+    found = [c for c in paged(f"repos/{repo()}/issues/{issue}/comments?per_page=100")
+             if c["user"]["login"] == BOT and marker in c["body"]]
+    return found[-1] if found else None
+
+
+def upsert_comment(issue, marker, body):
+    """Create the marked comment, or update it in place so the issue keeps a single one."""
+    text = f"{marker}\n{body}"
+    existing = find_comment(issue, marker)
+    if existing:
+        gh("api", "-X", "PATCH", f"repos/{repo()}/issues/comments/{existing['id']}", "-f", f"body={text}")
+    else:
+        gh("api", f"repos/{repo()}/issues/{issue}/comments", "-f", f"body={text}")
+
+
+def open_pull_requests(branch):
+    """Numbers of the open pull requests from this repository's own branch, never from a fork."""
+    owner = repo().split("/")[0]
+    return [pull["number"] for pull in paged(f"repos/{repo()}/pulls?state=open&per_page=100&head={owner}:{branch}")]
+
+
+def close_pull_requests(branch, comment):
+    """Close the workflows' pull request for the branch, if there is one, and delete the branch."""
+    for number in open_pull_requests(branch):
+        run("gh", "pr", "close", str(number), "--delete-branch", "--comment", comment)
+
+
+def head_commit():
+    """The commit that is checked out, which is the one a script just pushed."""
+    return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
+
+
+def own_held_runs(runs, commit):
+    """The held runs that belong to the commit the workflows just pushed to this repository.
+
+    A branch-name filter also returns runs from forks. Approving those would release
+    a stranger's code, so the repository and the exact commit both have to match.
+    """
+    return [run["id"] for run in runs
+            if run.get("conclusion") == "action_required"
+            and run.get("head_sha") == commit
+            and (run.get("head_repository") or {}).get("full_name") == repo()]
+
+
+def run_checks(branch, commit):
+    """Release the checks for a pull request the workflows opened.
+
+    GitHub holds the checks of a pull request opened with the workflow token until
+    someone approves them. This tries to approve them; if that is refused, a
+    maintainer approves them on the pull request with one click.
+    """
+    for _ in range(6):
+        time.sleep(5)
+        runs = json.loads(gh("api", f"repos/{repo()}/actions/runs?branch={branch}&event=pull_request&per_page=20",
+                             "--jq", ".workflow_runs"))
+        waiting = own_held_runs(runs, commit)
+        if waiting:
+            for run_id in waiting:
+                result = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo()}/actions/runs/{run_id}/approve"],
+                                        capture_output=True, text=True, cwd=ROOT)
+                print(f"approve checks for {branch}: {'ok' if result.returncode == 0 else result.stderr.strip()}")
+            return
+
+
+def is_declined(events, author):
+    """Whether a maintainer closed the request and no maintainer has reopened it since.
+
+    `events` are the issue's close and reopen events, oldest first, as (event, actor) pairs.
+    A close by the workflows or by the author is not a decision about the request, so it
+    changes nothing: in particular, the workflows closing a declined request again, or
+    the author closing and reopening it, does not lift the maintainer's decision.
+    Anyone other than the author who can close or reopen an issue is a maintainer.
+    """
+    declined = False
+    for event, actor in events:
+        if actor in (BOT, author):
+            continue
+        declined = event == "closed"
+    return declined
+
+
+def declined_by_maintainer(issue, author):
+    """Read the issue's history from GitHub and apply `is_declined`."""
+    lines = gh("api", "--paginate", f"repos/{repo()}/issues/{issue}/events?per_page=100", "--jq",
+               '.[] | select(.event == "closed" or .event == "reopened") | [.event, .actor.login // ""] | @tsv').splitlines()
+    return is_declined([tuple(line.split("\t")) for line in lines if line], author)
+
+
+def mentions(entry):
+    """The people to notify about a listing: the requester and up to two contacts."""
+    names = [entry.get("requested_by"), *entry.get("contacts", [])]
+    return " ".join(f"@{name}" for name in dict.fromkeys(n for n in names if n))

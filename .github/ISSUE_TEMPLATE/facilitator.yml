@@ -1,0 +1,57 @@
+name: List a facilitator
+description: Request a listing for a production facilitator
+title: "List facilitator: "
+labels: ["listing-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A workflow checks this request against the [listing criteria](https://github.com/x402-foundation/awesome-x402-tools/blob/main/CRITERIA.md) and comments with the result. To run it again, edit the issue or comment `/check`.
+
+        Listings are checked again every week. If yours stops meeting the criteria, an issue in this repository mentions you, and the listing is removed if that is not resolved within 30 days.
+  - type: input
+    id: name
+    attributes:
+      label: Name
+    validations:
+      required: true
+  - type: input
+    id: url
+    attributes:
+      label: Website or documentation
+    validations:
+      required: true
+  - type: input
+    id: description
+    attributes:
+      label: Description
+      description: One sentence saying what the facilitator supports, including whether it needs an API key. No prices or marketing claims.
+    validations:
+      required: true
+  - type: input
+    id: supported-url
+    attributes:
+      label: URL of /supported
+      description: Must answer without credentials.
+      placeholder: https://facilitator.example.com/supported
+    validations:
+      required: true
+  - type: input
+    id: api-docs
+    attributes:
+      label: API documentation for /verify and /settle
+    validations:
+      required: true
+  - type: input
+    id: contacts
+    attributes:
+      label: Additional contacts
+      description: Up to two more GitHub usernames to mention if the listing stops meeting the criteria, comma-separated. You are always mentioned.
+      placeholder: octocat, hubot
+  - type: input
+    id: relation
+    attributes:
+      label: Your relation to the project
+      placeholder: Maintainer, employee, user, none
+    validations:
+      required: true
